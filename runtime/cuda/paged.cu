@@ -30,12 +30,14 @@ __device__ __forceinline__ float pg_wsum(float v) {
   for (int o = PG_WARP / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
   return v;
 }
+__device__ __forceinline__ float pg_rsqrt(float x) { return rsqrtf(x); }
 #endif
 
 #ifdef VL_EMULATE
 #define pg_h2f vl_h2f
 #define pg_f2h vl_f2h
 #define pg_wsum vl_wsum
+#define pg_rsqrt vl_rsqrt_approx
 #endif
 
 // Fused per-token RoPE (positions[t], NeoX or normal adjacent pairs, partial n_rot <= head_dim)
@@ -124,7 +126,9 @@ extern "C" __global__ void vira_cu_paged_copy_block_f16(unsigned short *__restri
   const size_t dst_off = (size_t)dst_block * page_size * kv_dim + (size_t)i;
   const size_t src_off = (size_t)src_block * page_size * kv_dim + (size_t)i;
   k_pool[dst_off] = k_pool[src_off];
-  v_pool[dst_off] = v_pool[src_off];
+  if (v_pool != nullptr) {
+    v_pool[dst_off] = v_pool[src_off];
+  }
 }
 
 // Selective row gather: dst[r, cols] = src[row_idx[r], cols] for r < n_out.
@@ -240,4 +244,211 @@ vira_cu_paged_attn_ragged_f16(const float *__restrict__ q, const unsigned short 
       if (i < nd && d < head_dim) orow[d] = o[i] * inv;
     }
   }
+}
+
+// ============================================================================
+// Paged Multi-Head Latent Attention (MLA: DeepSeek-V2 / V3 / R1 / V3.2 / Kimi-K2)
+// Latent pool `cache_pool` is [num_blocks * page_size, kv_lora + rope] in FP16.
+// ============================================================================
+
+__device__ __forceinline__ void pg_mla_yarn_cs(int pair_idx, int pos, int n_rot,
+                                               float freq_base, float freq_scale,
+                                               float ext_factor, float attn_factor,
+                                               float corr0, float corr1,
+                                               float &cs, float &sn) {
+  const float theta_extrap = (float)pos * powf(freq_base, -(2.0f * (float)pair_idx) / (float)n_rot);
+  const float theta_interp = freq_scale * theta_extrap;
+  float th = theta_interp;
+  float mscale = attn_factor;
+  if (ext_factor != 0.0f) {
+    float denom = corr1 - corr0;
+    if (denom < 0.001f) denom = 0.001f;
+    float y = ((float)pair_idx - corr0) / denom;
+    float ramp = 1.0f - fminf(1.0f, fmaxf(0.0f, y));
+    float mix = ramp * ext_factor;
+    th = theta_interp * (1.0f - mix) + theta_extrap * mix;
+    mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+  }
+  cs = cosf(th) * mscale;
+  sn = sinf(th) * mscale;
+}
+
+// Paged MLA stage 1: RMSNorm(kvpe[t, 0..kv_lora]) | YaRN-RoPE(kvpe[t, kv_lora..], positions[t])
+// scattered in FP16 to physical row slot_map[t] of `cache_pool`. Grid (T, 1), block 256.
+extern "C" __global__ void __launch_bounds__(PG_THREADS)
+vira_cu_paged_mla_kv_store_f16(const float *__restrict__ kvpe, const float *__restrict__ kv_norm_w,
+                               unsigned short *__restrict__ cache_pool,
+                               const int *__restrict__ positions, const int *__restrict__ slot_map,
+                               int T, int kv_lora, int rope, float eps,
+                               float freq_base, float freq_scale, float ext_factor,
+                               float attn_factor, float corr0, float corr1) {
+  __shared__ float sdata[PG_THREADS];
+  const int t = (int)blockIdx.x;
+  if (t >= T) return;
+  const int phys_row = slot_map[t];
+  if (phys_row < 0) return;
+  const int tid = (int)threadIdx.x;
+  const int pos = positions[t];
+  const int stride = kv_lora + rope;
+  const float *src = kvpe + (size_t)t * (size_t)stride;
+  unsigned short *dst = cache_pool + (size_t)phys_row * (size_t)stride;
+
+  float acc = 0.0f;
+  for (int c = tid; c < kv_lora; c += PG_THREADS) {
+    const float v = src[c];
+    acc += v * v;
+  }
+  sdata[tid] = acc;
+  VL_SYNC();
+  for (int o = PG_THREADS / 2; o > 0; o >>= 1) {
+    if (tid < o) sdata[tid] += sdata[tid + o];
+    VL_SYNC();
+  }
+  const float inv = pg_rsqrt(sdata[0] / (float)kv_lora + eps);
+  for (int c = tid; c < kv_lora; c += PG_THREADS) {
+    dst[c] = pg_f2h(src[c] * inv * kv_norm_w[c]);
+  }
+  const int half_r = rope / 2;
+  for (int j = tid; j < half_r; j += PG_THREADS) {
+    float cs, sn;
+    pg_mla_yarn_cs(j, pos, rope, freq_base, freq_scale, ext_factor, attn_factor, corr0, corr1, cs, sn);
+    const float x0 = src[kv_lora + 2 * j];
+    const float x1 = src[kv_lora + 2 * j + 1];
+    dst[kv_lora + 2 * j]     = pg_f2h(x0 * cs - x1 * sn);
+    dst[kv_lora + 2 * j + 1] = pg_f2h(x0 * sn + x1 * cs);
+  }
+}
+
+// Paged MLA stage 2: split q [T, nh, nope + rope] into head-major qn [nh, T, nope]
+// and YaRN-roped qpe [T, nh, rope] at per-token positions[t]. Grid (nh, T), block 128.
+extern "C" __global__ void __launch_bounds__(128)
+vira_cu_paged_mla_q_split_f32(const float *__restrict__ q, float *__restrict__ qn,
+                              float *__restrict__ qpe, const int *__restrict__ positions,
+                              int T, int nh, int nope, int rope,
+                              float freq_base, float freq_scale, float ext_factor,
+                              float attn_factor, float corr0, float corr1) {
+  const int tid = (int)threadIdx.x;
+  const int h = (int)blockIdx.x;
+  const int t = (int)blockIdx.y;
+  if (h >= nh || t >= T) return;
+  const int pos = positions[t];
+  const int qd = nope + rope;
+  const float *qr = q + ((size_t)t * (size_t)nh + (size_t)h) * (size_t)qd;
+  float *qnr = qn + ((size_t)h * (size_t)T + (size_t)t) * (size_t)nope;
+  float *qper = qpe + ((size_t)t * (size_t)nh + (size_t)h) * (size_t)rope;
+
+  for (int i = tid; i < nope; i += 128) qnr[i] = qr[i];
+  const int half_r = rope / 2;
+  for (int j = tid; j < half_r; j += 128) {
+    float cs, sn;
+    pg_mla_yarn_cs(j, pos, rope, freq_base, freq_scale, ext_factor, attn_factor, corr0, corr1, cs, sn);
+    const float x0 = qr[nope + 2 * j];
+    const float x1 = qr[nope + 2 * j + 1];
+    qper[2 * j]     = x0 * cs - x1 * sn;
+    qper[2 * j + 1] = x0 * sn + x1 * cs;
+  }
+}
+
+// Paged MLA stage 4: absorbed online-softmax attention over FP16 paged `cache_pool`
+// [num_blocks * page_size, kv_lora + rope].
+//   qa:           [nh, T, kv_lora] (float32)
+//   qpe:          [T, nh, rope]    (float32)
+//   ctx_out:      [nh, T, kv_lora] (float32)
+//   mask:         optional [T, mask_stride] additive mask (< -1e20f = masked out)
+// Requires kv_lora <= 1024, rope <= 256. Grid (nh, T), block 256 (8 warps).
+extern "C" __global__ void __launch_bounds__(PG_THREADS)
+vira_cu_paged_mla_attn_f16(const float *__restrict__ qa, const float *__restrict__ qpe,
+                           const unsigned short *__restrict__ cache_pool,
+                           const int *__restrict__ q_seq_id, const int *__restrict__ q_max_kv,
+                           const int *__restrict__ block_tables,
+                           const float *__restrict__ mask, int has_mask, int mask_stride,
+                           float *__restrict__ ctx_out, int T, int nh, int kv_lora, int rope,
+                           int max_blocks, int page_size, float scale) {
+  __shared__ float sqa[1024];
+  __shared__ float sqpe[256];
+  __shared__ float sscores[PG_WARPS];
+
+  const int tid = (int)threadIdx.x;
+  const int wp = tid / PG_WARP;
+  const int lane = tid & (PG_WARP - 1);
+  const int h = (int)blockIdx.x;
+  const int t = (int)blockIdx.y;
+  if (h >= nh || t >= T) return;
+
+  const int hm = h * T + t;
+  const int stride = kv_lora + rope;
+  const int seq_b = q_seq_id[t];
+  const int n_keys = q_max_kv[t];
+  const int *bt = block_tables + (size_t)seq_b * (size_t)max_blocks;
+
+  const float *qar = qa + (size_t)hm * (size_t)kv_lora;
+  const float *qper = qpe + ((size_t)t * (size_t)nh + (size_t)h) * (size_t)rope;
+  for (int c = tid; c < kv_lora; c += PG_THREADS) sqa[c] = qar[c];
+  for (int c = tid; c < rope; c += PG_THREADS) sqpe[c] = qper[c];
+  VL_SYNC();
+
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  float m_val = -1e30f;
+  float l_val = 0.0f;
+
+  for (int k0 = 0; k0 < n_keys; k0 += PG_WARPS) {
+    const int k = k0 + wp;
+    float sc = -1e30f;
+    if (k < n_keys) {
+      bool masked = (has_mask && mask != nullptr && mask[(size_t)t * (size_t)mask_stride + (size_t)k] < -1e20f);
+      if (!masked) {
+        const int phys_blk = bt[k / page_size];
+        const int blk_off = k % page_size;
+        const size_t phys_row = (size_t)phys_blk * (size_t)page_size + (size_t)blk_off;
+        const unsigned short *cr = cache_pool + phys_row * (size_t)stride;
+        float dot = 0.0f;
+        for (int c = lane; c < kv_lora; c += PG_WARP) dot += sqa[c] * pg_h2f(cr[c]);
+        for (int c = lane; c < rope; c += PG_WARP) dot += sqpe[c] * pg_h2f(cr[kv_lora + c]);
+        sc = pg_wsum(dot) * scale;
+      }
+    }
+    if (lane == 0) sscores[wp] = sc;
+    VL_SYNC();
+
+    const int kn = (n_keys - k0) < PG_WARPS ? (n_keys - k0) : PG_WARPS;
+    float bmax = m_val;
+    for (int j = 0; j < kn; j++) {
+      if (sscores[j] > bmax) bmax = sscores[j];
+    }
+    const float rescale = (l_val > 0.0f) ? expf(m_val - bmax) : 0.0f;
+    acc0 *= rescale;
+    acc1 *= rescale;
+    acc2 *= rescale;
+    acc3 *= rescale;
+    l_val *= rescale;
+    m_val = bmax;
+
+    for (int j = 0; j < kn; j++) {
+      const float sj = sscores[j];
+      if (sj <= -1e29f) continue;
+      const float wj = expf(sj - m_val);
+      l_val += wj;
+      const int k_j = k0 + j;
+      const int phys_blk = bt[k_j / page_size];
+      const int blk_off = k_j % page_size;
+      const size_t phys_row = (size_t)phys_blk * (size_t)page_size + (size_t)blk_off;
+      const unsigned short *cr = cache_pool + phys_row * (size_t)stride;
+      const int c0 = tid;
+      const int c1 = tid + 256;
+      const int c2 = tid + 512;
+      const int c3 = tid + 768;
+      if (c0 < kv_lora) acc0 += wj * pg_h2f(cr[c0]);
+      if (c1 < kv_lora) acc1 += wj * pg_h2f(cr[c1]);
+      if (c2 < kv_lora) acc2 += wj * pg_h2f(cr[c2]);
+      if (c3 < kv_lora) acc3 += wj * pg_h2f(cr[c3]);
+    }
+    VL_SYNC();
+  }
+
+  const float inv_l = l_val > 0.0f ? (1.0f / l_val) : 0.0f;
+  float *co = ctx_out + (size_t)hm * (size_t)kv_lora;
+  if (tid < kv_lora) co[tid] = acc0 * inv_l;
+  if (tid + 256 < kv_lora) co[tid + 256] = acc1 * inv_l;
+  if (tid + 512 < kv_lora) co[tid + 512] = acc2 * inv_l;
+  if (tid + 768 < kv_lora) co[tid + 768] = acc3 * inv_l;
 }

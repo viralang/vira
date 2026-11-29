@@ -508,6 +508,25 @@ extern "C" void run_paged_attn(const float *q, const unsigned short *kp, const u
   VL_LAUNCH_THREADED(vira_cu_paged_attn_ragged_f16, nh, T, 256, q, kp, vp, o, seq_id, max_kv, bt, sinks,
                      nh, kvm, hd, kvd, T, max_b, ps, scale, win, scap, hs);
 }
+extern "C" void run_mla_kv_store(const float *kvpe, const float *nw, unsigned short *cp,
+                                 const int *pos, const int *smap, int T, int kvl, int rope, float eps,
+                                 float base, float fsc, float ext, float af, float c0, float c1) {
+  VL_LAUNCH_THREADED(vira_cu_paged_mla_kv_store_f16, T, 1, 256, kvpe, nw, cp, pos, smap,
+                     T, kvl, rope, eps, base, fsc, ext, af, c0, c1);
+}
+extern "C" void run_mla_q_split(const float *q, float *qn, float *qpe, const int *pos,
+                                int T, int nh, int nope, int rope, float base, float fsc,
+                                float ext, float af, float c0, float c1) {
+  VL_LAUNCH_THREADED(vira_cu_paged_mla_q_split_f32, nh, T, 128, q, qn, qpe, pos,
+                     T, nh, nope, rope, base, fsc, ext, af, c0, c1);
+}
+extern "C" void run_mla_attn(const float *qa, const float *qpe, const unsigned short *cp,
+                             const int *seq_id, const int *max_kv, const int *bt,
+                             const float *mask, int hm, int mstride, float *co,
+                             int T, int nh, int kvl, int rope, int max_b, int ps, float scale) {
+  VL_LAUNCH_THREADED(vira_cu_paged_mla_attn_f16, nh, T, 256, qa, qpe, cp, seq_id, max_kv, bt,
+                     mask, hm, mstride, co, T, nh, kvl, rope, max_b, ps, scale);
+}
 ''')
     cmd = ['g++', '-std=c++20', '-O2', '-shared', '-pthread', '-I', HERE, src, '-o', out]
     if os.name != 'nt':
@@ -640,6 +659,121 @@ extern "C" void run_paged_attn(const float *q, const unsigned short *kp, const u
         ok &= good
         print('paged_attn nh=%d kv=%d hd=%3d neox=%d win=%2d scap=%.0f sink=%d  rel err %.1e  break=%s  %s' %
               (nh, nkv, hd, neox, win, scap, use_sinks, err, break_caught, 'ok' if good else 'FAIL'))
+
+    # Test Paged MLA (single-pool CoW + YaRN RoPE + optional DSA mask + ragged block_tables)
+    for nh, kvl, nope, rope, use_yarn, use_mask in [
+        (8, 512, 128, 64, 0, 0),
+        (4, 256, 64, 64, 1, 1),
+    ]:
+        stride = kvl + rope
+        n_blocks = 12
+        cp = np.zeros((n_blocks * ps, stride), np.uint16)
+        hist = rng.standard_normal((n_blocks * ps, stride)).astype(np.float16)
+        cp[:] = hist.view(np.uint16)
+        bt = np.array([[5, 2, 0], [5, 9, 0], [7, 0, 0]], np.int32)
+
+        # Single-pool CoW copy (v_pool = NULL)
+        lib.run_copy_blk(cp.ctypes.data_as(ctypes.c_void_p), None, 9, 2, ps, stride, 3)
+        cow_mla_ok = bool(np.array_equal(cp[9 * ps:9 * ps + 3], cp[2 * ps:2 * ps + 3]))
+
+        positions = np.array([19, 16, 17, 18, 19, 20, 21, 0, 1, 2, 3, 4], np.int32)
+        seq_id = np.array([0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2], np.int32)
+        max_kv = positions + 1
+        smap = np.array([
+            2 * ps + 3,
+            9 * ps + 0, 9 * ps + 1, 9 * ps + 2, 9 * ps + 3, 9 * ps + 4, 9 * ps + 5,
+            7 * ps + 0, 7 * ps + 1, 7 * ps + 2, 7 * ps + 3, 7 * ps + 4,
+        ], np.int32)
+        T = len(positions)
+        kvpe = rng.standard_normal((T, stride)).astype(np.float32)
+        nw = (0.5 + rng.random(kvl)).astype(np.float32)
+        q = rng.standard_normal((T, nh, nope + rope)).astype(np.float32)
+        qa = rng.standard_normal((nh, T, kvl)).astype(np.float32)
+        eps = 1e-6
+        base = 10000.0
+        fsc = 0.25 if use_yarn else 1.0
+        ext = 1.0 if use_yarn else 0.0
+        af = 0.85 if use_yarn else 1.0
+        c0, c1 = (4.0, 24.0) if use_yarn else (0.0, float(rope - 1))
+
+        lib.run_mla_kv_store(kvpe.ctypes.data_as(ctypes.c_void_p), nw.ctypes.data_as(ctypes.c_void_p),
+                             cp.ctypes.data_as(ctypes.c_void_p), positions.ctypes.data_as(ctypes.c_void_p),
+                             smap.ctypes.data_as(ctypes.c_void_p), T, kvl, rope,
+                             ctypes.c_float(eps), ctypes.c_float(base), ctypes.c_float(fsc),
+                             ctypes.c_float(ext), ctypes.c_float(af), ctypes.c_float(c0), ctypes.c_float(c1))
+        qn = np.zeros((nh, T, nope), np.float32)
+        qpe = np.zeros((T, nh, rope), np.float32)
+        lib.run_mla_q_split(q.ctypes.data_as(ctypes.c_void_p), qn.ctypes.data_as(ctypes.c_void_p),
+                            qpe.ctypes.data_as(ctypes.c_void_p), positions.ctypes.data_as(ctypes.c_void_p),
+                            T, nh, nope, rope, ctypes.c_float(base), ctypes.c_float(fsc),
+                            ctypes.c_float(ext), ctypes.c_float(af), ctypes.c_float(c0), ctypes.c_float(c1))
+
+        mstride = int(max_kv.max())
+        mask = np.zeros((T, mstride), np.float32)
+        if use_mask:
+            for t in range(T):
+                if max_kv[t] > 4:
+                    mask[t, 1:max_kv[t]:2] = -1e30
+
+        co = np.full((nh, T, kvl), np.nan, np.float32)
+        scale = 1.0 / np.sqrt(nope + rope)
+        lib.run_mla_attn(qa.ctypes.data_as(ctypes.c_void_p), qpe.ctypes.data_as(ctypes.c_void_p),
+                         cp.ctypes.data_as(ctypes.c_void_p), seq_id.ctypes.data_as(ctypes.c_void_p),
+                         max_kv.ctypes.data_as(ctypes.c_void_p), bt.ctypes.data_as(ctypes.c_void_p),
+                         mask.ctypes.data_as(ctypes.c_void_p) if use_mask else None, use_mask, mstride,
+                         co.ctypes.data_as(ctypes.c_void_p), T, nh, kvl, rope, 3, ps, ctypes.c_float(scale))
+
+        # Independent float64 NumPy reference over the FP16-rounded cache pool + YaRN math
+        def yarn_cs(pos_arr):
+            j = np.arange(rope // 2, dtype=np.float32)[None, :]
+            te = pos_arr[:, None].astype(np.float32) * (base ** (-2.0 * j / rope))
+            ti = fsc * te
+            th = ti.copy()
+            ms = np.float32(af)
+            if ext != 0.0:
+                y = (j - c0) / max(0.001, c1 - c0)
+                ramp = 1.0 - np.clip(y, 0.0, 1.0)
+                mix = ramp * ext
+                th = ti * (1.0 - mix) + te * mix
+                ms = np.float32(af * (1.0 + 0.1 * np.log(1.0 / fsc)))
+            return np.cos(th) * ms, np.sin(th) * ms
+
+        cs_ref, sn_ref = yarn_cs(positions)
+        qpe_want = q[:, :, nope:].copy()
+        x0, x1 = qpe_want[:, :, 0::2].copy(), qpe_want[:, :, 1::2].copy()
+        qpe_want[:, :, 0::2] = x0 * cs_ref[:, None, :] - x1 * sn_ref[:, None, :]
+        qpe_want[:, :, 1::2] = x0 * sn_ref[:, None, :] + x1 * cs_ref[:, None, :]
+        qsplit_err = max(np.abs(qn.transpose(1, 0, 2) - q[:, :, :nope]).max(), np.abs(qpe - qpe_want).max())
+
+        cp_f64 = cp.view(np.float16).astype(np.float64)
+        want_co = np.zeros((nh, T, kvl), np.float64)
+        for t in range(T):
+            b = int(seq_id[t])
+            nk = int(max_kv[t])
+            phys_rows = [int(bt[b, j // ps]) * ps + (j % ps) for j in range(nk)]
+            C_seq = cp_f64[phys_rows]
+            for h in range(nh):
+                sc = (C_seq[:, :kvl] @ qa[h, t].astype(np.float64) + C_seq[:, kvl:] @ qpe[t, h].astype(np.float64)) * scale
+                if use_mask:
+                    sc = np.where(mask[t, :nk] < -1e20, -np.inf, sc)
+                mx = np.max(sc)
+                p = np.where(np.isneginf(sc), 0.0, np.exp(sc - mx))
+                want_co[h, t] = (p / p.sum()) @ C_seq[:, :kvl]
+
+        mla_err = np.abs(co - want_co).max() / max(1e-9, np.abs(want_co).max())
+        # Deliberate break proof (AGENTS.md Rule 1)
+        bt_bad = bt.copy(); bt_bad[0, 0] = 7
+        co_bad = np.zeros_like(co)
+        lib.run_mla_attn(qa.ctypes.data_as(ctypes.c_void_p), qpe.ctypes.data_as(ctypes.c_void_p),
+                         cp.ctypes.data_as(ctypes.c_void_p), seq_id.ctypes.data_as(ctypes.c_void_p),
+                         max_kv.ctypes.data_as(ctypes.c_void_p), bt_bad.ctypes.data_as(ctypes.c_void_p),
+                         mask.ctypes.data_as(ctypes.c_void_p) if use_mask else None, use_mask, mstride,
+                         co_bad.ctypes.data_as(ctypes.c_void_p), T, nh, kvl, rope, 3, ps, ctypes.c_float(scale))
+        mla_break = bool(np.abs(co_bad - want_co).max() > 1e-2)
+        good_mla = bool(cow_mla_ok and qsplit_err < 1e-5 and mla_err < 1e-5 and mla_break)
+        ok &= good_mla
+        print('paged_mla  nh=%d kvl=%3d rope=%2d yarn=%d mask=%d  rel err %.1e  break=%s  %s' %
+              (nh, kvl, rope, use_yarn, use_mask, mla_err, mla_break, 'ok' if good_mla else 'FAIL'))
     return ok
 
 

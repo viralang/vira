@@ -438,8 +438,9 @@ typedef struct {
   vira_cu_function cu_k_mla_hmd_to_mhd; // fused.cu: transpose [nh, M, D] -> [M, nh, D]
   vira_cu_deviceptr cu_mla_scratch;
   size_t cu_mla_scratch_cap;
-  vira_cu_module cu_paged_module;       // runtime/cuda/paged.cu: PagedAttention & ragged batching
+  vira_cu_module cu_paged_module;       // runtime/cuda/paged.cu: PagedAttention, Paged MLA & ragged batching
   vira_cu_function cu_k_paged_rope_write, cu_k_paged_copy_block, cu_k_paged_gather_rows, cu_k_paged_attn;
+  vira_cu_function cu_k_paged_mla_kv_store, cu_k_paged_mla_q_split, cu_k_paged_mla_attn;
   vira_cu_deviceptr cu_paged_scratch;
   size_t cu_paged_scratch_cap;
   size_t cu_paged_off_pos, cu_paged_off_slot, cu_paged_off_seq, cu_paged_off_maxkv, cu_paged_off_bt, cu_paged_off_rows;
@@ -4793,6 +4794,9 @@ static inline bool _vira_gpu_init_cuda_locked(void *lib) {
       (void)g->cuModuleGetFunction(&g->cu_k_paged_copy_block, pm, "vira_cu_paged_copy_block_f16");
       (void)g->cuModuleGetFunction(&g->cu_k_paged_gather_rows, pm, "vira_cu_paged_gather_rows_f32");
       (void)g->cuModuleGetFunction(&g->cu_k_paged_attn, pm, "vira_cu_paged_attn_ragged_f16");
+      (void)g->cuModuleGetFunction(&g->cu_k_paged_mla_kv_store, pm, "vira_cu_paged_mla_kv_store_f16");
+      (void)g->cuModuleGetFunction(&g->cu_k_paged_mla_q_split, pm, "vira_cu_paged_mla_q_split_f32");
+      (void)g->cuModuleGetFunction(&g->cu_k_paged_mla_attn, pm, "vira_cu_paged_mla_attn_f16");
     }
   }
   {
@@ -5574,6 +5578,7 @@ static inline void vira_gpu_shutdown(void) {
       }
       _vira_gpu.cu_k_paged_rope_write = _vira_gpu.cu_k_paged_copy_block = NULL;
       _vira_gpu.cu_k_paged_gather_rows = _vira_gpu.cu_k_paged_attn = NULL;
+      _vira_gpu.cu_k_paged_mla_kv_store = _vira_gpu.cu_k_paged_mla_q_split = _vira_gpu.cu_k_paged_mla_attn = NULL;
       if (_vira_gpu.cu_paged_scratch != 0 && _vira_gpu.cuMemFree) _vira_gpu.cuMemFree(_vira_gpu.cu_paged_scratch);
       _vira_gpu.cu_paged_scratch = 0;
       _vira_gpu.cu_paged_scratch_cap = 0;
@@ -10426,17 +10431,19 @@ static inline int vira_gpu_paged_copy_block(const float *k_pool_host, const floa
   }
   pthread_mutex_lock(&_vira_gpu.lock);
   _vira_gpu_kv_entry *ek = _vira_gpu_kv_find_locked(k_pool_host);
-  _vira_gpu_kv_entry *ev = _vira_gpu_kv_find_locked(v_pool_host);
+  _vira_gpu_kv_entry *ev = (v_pool_host != NULL) ? _vira_gpu_kv_find_locked(v_pool_host) : NULL;
   int ok = 0;
-  if (ek != NULL && ev != NULL && ek->cols == ev->cols && _vira_gpu.cu_k_paged_copy_block != NULL &&
-      _vira_gpu_cuda_ensure_ctx_locked() && _vira_gpu_kv_ready_locked(ek) && _vira_gpu_kv_ready_locked(ev)) {
+  if (ek != NULL && _vira_gpu.cu_k_paged_copy_block != NULL && _vira_gpu_cuda_ensure_ctx_locked() &&
+      _vira_gpu_kv_ready_locked(ek) &&
+      (ev == NULL || (ek->cols == ev->cols && _vira_gpu_kv_ready_locked(ev)))) {
     int32_t kvd = ek->cols, ps = page_size, db = dst_block, sb = src_block, nr = n_rows;
+    vira_cu_deviceptr v_dev = ev ? ev->dev : 0;
     long long n = (long long)nr * kvd;
-    void *args[] = {&ek->dev, &ev->dev, &db, &sb, &ps, &kvd, &nr};
+    void *args[] = {&ek->dev, &v_dev, &db, &sb, &ps, &kvd, &nr};
     if (_vira_gpu.cuLaunchKernel(_vira_gpu.cu_k_paged_copy_block, (unsigned int)((n + 255) / 256), 1, 1,
                                  256, 1, 1, 0, _vira_gpu.cu_stream, args, NULL) == VIRA_CUDA_SUCCESS) {
       ek->state = 1;
-      ev->state = 1;
+      if (ev) ev->state = 1;
       ok = 1;
     }
   }
@@ -10591,6 +10598,347 @@ static inline int vira_gpu_paged_gather_rows(float *dst, float *src, int32_t src
   }
   pthread_mutex_unlock(&_vira_gpu.lock);
   return ok;
+}
+
+// Ragged Paged Multi-Head Latent Attention (Phase 7.2b: T-144) over FP16 `cache_pool`
+// [num_blocks * page_size, kv_lora + rope]. Reuses ragged device step indices uploaded by
+// `vira_gpu_paged_step_begin` and batched per-head quantized/F32 projections `wkb` & `wvb`.
+static inline int vira_gpu_paged_mla_attention(float *out, const float *q, const float *kvpe,
+                                               const float *kv_norm_w, float *cache_pool,
+                                               const float *wkb, const float *wvb,
+                                               int32_t T, int32_t page_size, int32_t nh,
+                                               int32_t nope, int32_t rope, int32_t kv_lora,
+                                               int32_t hdv, float eps, float base, float fscale,
+                                               float ext, float attn_factor, float bf, float bsl,
+                                               int32_t ctx_orig, float scale,
+                                               const float *mask, int32_t has_mask, int32_t mask_stride) {
+  const char *env_mla = getenv("VIRA_GPU_MLA");
+  if (env_mla != NULL && strcmp(env_mla, "0") == 0) return 0;
+  if (_vira_gpu_kv_n == 0 || T <= 0 || nh <= 0 || kv_lora <= 0 || kv_lora > 1024 ||
+      rope <= 0 || rope > 256 || (rope & 1) != 0 ||
+      __atomic_load_n(&_vira_gpu.initialized, __ATOMIC_ACQUIRE) != 2) {
+    return 0;
+  }
+  const int stride = kv_lora + rope;
+  const int qd = nope + rope;
+  const int P = nh * T;
+  const size_t q_bytes = (size_t)T * (size_t)nh * (size_t)qd * sizeof(float);
+  const size_t kvpe_bytes = (size_t)T * (size_t)stride * sizeof(float);
+  const size_t out_bytes = (size_t)T * (size_t)nh * (size_t)hdv * sizeof(float);
+  const size_t mask_bytes = (has_mask && mask_stride > 0) ? (size_t)T * (size_t)mask_stride * sizeof(float) : 0;
+
+  pthread_mutex_lock(&_vira_gpu.lock);
+  _vira_gpu_kv_entry *ec = _vira_gpu_kv_find_locked(cache_pool);
+  if (ec == NULL || ec->cols != stride || !_vira_gpu.available || !_vira_gpu.enabled ||
+      _vira_gpu.active_backend != VIRA_GPU_BACKEND_CUDA ||
+      _vira_gpu.cu_k_paged_mla_kv_store == NULL || _vira_gpu.cu_k_paged_mla_q_split == NULL ||
+      _vira_gpu.cu_k_paged_mla_attn == NULL || _vira_gpu.cu_k_mla_proj_f32 == NULL ||
+      _vira_gpu.cu_k_mla_hmd_to_mhd == NULL || _vira_gpu.cu_paged_scratch == 0 ||
+      _vira_gpu.cu_paged_T != T || !_vira_gpu_cuda_ensure_ctx_locked() ||
+      !_vira_gpu_kv_ready_locked(ec)) {
+    if (ec) (void)_vira_gpu_kv_download_locked(ec);
+    pthread_mutex_unlock(&_vira_gpu.lock);
+    return 0;
+  }
+
+  vira_cl_int err = 0;
+  _vira_gpu_wfmt fmt_nw = VIRA_WFMT_F32, fmt_kb = VIRA_WFMT_F32, fmt_vb = VIRA_WFMT_F32;
+  _vira_gpu_cache_entry *w_nw = _vira_gpu_get_or_upload_weight_locked(kv_norm_w, (size_t)kv_lora, false, false, &fmt_nw, &err);
+  _vira_gpu_cache_entry *w_kb = (err == VIRA_CL_SUCCESS)
+      ? _vira_gpu_get_or_upload_weight_locked(wkb, (size_t)nh * (size_t)kv_lora * (size_t)nope, false, true, &fmt_kb, &err) : NULL;
+  _vira_gpu_cache_entry *w_vb = (err == VIRA_CL_SUCCESS)
+      ? _vira_gpu_get_or_upload_weight_locked(wvb, (size_t)nh * (size_t)hdv * (size_t)kv_lora, false, true, &fmt_vb, &err) : NULL;
+  const size_t rkb = (fmt_kb == VIRA_WFMT_F32) ? 0 : _vira_gpu_wfmt_row_bytes(fmt_kb, nope);
+  const size_t rvb = (fmt_vb == VIRA_WFMT_F32) ? 0 : _vira_gpu_wfmt_row_bytes(fmt_vb, kv_lora);
+  if (err != VIRA_CL_SUCCESS || !w_nw || !w_kb || !w_vb ||
+      (fmt_kb != VIRA_WFMT_F32 && (rkb == 0 || (nope & 31) != 0)) ||
+      (fmt_vb != VIRA_WFMT_F32 && (rvb == 0 || (kv_lora & 31) != 0))) {
+    (void)_vira_gpu_kv_download_locked(ec);
+    pthread_mutex_unlock(&_vira_gpu.lock);
+    return 0;
+  }
+
+  const size_t a = 256;
+  const size_t s_ids = (size_t)P * sizeof(int32_t);
+  const size_t s_qn  = (size_t)P * (size_t)nope * sizeof(float);
+  const size_t s_qpe = (size_t)P * (size_t)rope * sizeof(float);
+  const size_t s_qa  = (size_t)P * (size_t)kv_lora * sizeof(float);
+  const size_t s_ctx = (size_t)P * (size_t)kv_lora * sizeof(float);
+  const size_t s_ot  = (size_t)P * (size_t)hdv * sizeof(float);
+  const int max_qk = nope > kv_lora ? nope : kv_lora;
+  const size_t s_q8  = (size_t)P * (size_t)((max_qk + 31) / 32) * 40u;
+  const size_t o_ids = 0;
+  const size_t o_qn  = (o_ids + s_ids + a - 1) / a * a;
+  const size_t o_qpe = (o_qn  + s_qn  + a - 1) / a * a;
+  const size_t o_qa  = (o_qpe + s_qpe + a - 1) / a * a;
+  const size_t o_ctx = (o_qa  + s_qa  + a - 1) / a * a;
+  const size_t o_ot  = (o_ctx + s_ctx + a - 1) / a * a;
+  const size_t o_q8  = (o_ot  + s_ot  + a - 1) / a * a;
+  const size_t total = o_q8 + s_q8;
+  if (_vira_gpu.cu_mla_scratch_cap < total) {
+    if (_vira_gpu.cu_mla_scratch != 0 && _vira_gpu.cuMemFree) {
+      _vira_gpu.cuMemFree(_vira_gpu.cu_mla_scratch);
+      _vira_gpu.cu_mla_scratch = 0;
+      _vira_gpu.cu_mla_scratch_cap = 0;
+    }
+    if (_vira_gpu.cuMemAlloc(&_vira_gpu.cu_mla_scratch, total) != VIRA_CUDA_SUCCESS ||
+        _vira_gpu.cu_mla_scratch == 0) {
+      (void)_vira_gpu_kv_download_locked(ec);
+      pthread_mutex_unlock(&_vira_gpu.lock);
+      return 0;
+    }
+    _vira_gpu.cu_mla_scratch_cap = total;
+  }
+
+  bool hit = false;
+  _vira_gpu_act_entry *s_q = _vira_gpu_get_or_upload_activation_locked(q, q_bytes, false, &hit, NULL, NULL, 0, 0, NULL, &err);
+  _vira_gpu_act_entry *s_kv = (err == VIRA_CL_SUCCESS && s_q)
+      ? _vira_gpu_get_or_upload_activation_locked(kvpe, kvpe_bytes, false, &hit, s_q->dev_buf, NULL, s_q->cu_buf, 0, NULL, &err) : NULL;
+  _vira_gpu_act_entry *s_mask = (err == VIRA_CL_SUCCESS && s_kv && has_mask && mask != NULL && mask_bytes > 0)
+      ? _vira_gpu_get_or_upload_activation_locked(mask, mask_bytes, false, &hit, s_q->dev_buf, s_kv->dev_buf, s_q->cu_buf, s_kv->cu_buf, NULL, &err) : NULL;
+  _vira_gpu_act_entry *s_out = NULL;
+  if (err == VIRA_CL_SUCCESS && s_kv && (!has_mask || s_mask != NULL || mask_bytes == 0)) {
+    s_out = _vira_gpu_act_hash_find_locked(out);
+    if (s_out == NULL || s_out->bytes != out_bytes || s_out->cu_buf == 0) {
+      s_out = _vira_gpu_alloc_activation_slot_locked(out_bytes, s_q->dev_buf, s_kv->dev_buf, NULL,
+                                                     s_q->cu_buf, s_kv->cu_buf, s_mask ? s_mask->cu_buf : 0, NULL, NULL, &err);
+      if (err == VIRA_CL_SUCCESS && s_out != NULL) {
+        _vira_gpu_act_bind_locked(s_out, out, out_bytes, s_out->epoch, s_out->last_used, false);
+      }
+    }
+  }
+  if (err != VIRA_CL_SUCCESS || !s_q || !s_kv || !s_out || (has_mask && mask_bytes > 0 && !s_mask)) {
+    (void)_vira_gpu_kv_download_locked(ec);
+    pthread_mutex_unlock(&_vira_gpu.lock);
+    return 0;
+  }
+
+  const vira_cu_deviceptr b = _vira_gpu.cu_mla_scratch;
+  bool ok = true;
+  if (fmt_kb != VIRA_WFMT_F32 || fmt_vb != VIRA_WFMT_F32) {
+    int32_t *h_ids = (int32_t *)malloc(s_ids);
+    if (!h_ids) {
+      (void)_vira_gpu_kv_download_locked(ec);
+      pthread_mutex_unlock(&_vira_gpu.lock);
+      return 0;
+    }
+    for (int h = 0; h < nh; h++)
+      for (int t = 0; t < T; t++) h_ids[h * T + t] = h;
+    ok = (_vira_gpu.cuMemcpyHtoD(b + o_ids, h_ids, s_ids) == VIRA_CUDA_SUCCESS);
+    free(h_ids);
+  }
+
+  float corr0 = 0.0f, corr1 = (float)(rope - 1);
+  if (ext != 0.0f && ctx_orig > 0 && base > 1.0f) {
+    const float pi2 = 6.28318530717958647692f;
+    float st = floorf((float)rope * logf((float)ctx_orig / (bf * pi2)) / (2.0f * logf(base)));
+    float en = ceilf((float)rope * logf((float)ctx_orig / (bsl * pi2)) / (2.0f * logf(base)));
+    corr0 = st > 0.0f ? st : 0.0f;
+    corr1 = en < (float)(rope - 1) ? en : (float)(rope - 1);
+  }
+
+  vira_cu_deviceptr d_pos = _vira_gpu.cu_paged_scratch + _vira_gpu.cu_paged_off_pos;
+  vira_cu_deviceptr d_slot = _vira_gpu.cu_paged_scratch + _vira_gpu.cu_paged_off_slot;
+  vira_cu_deviceptr d_seq = _vira_gpu.cu_paged_scratch + _vira_gpu.cu_paged_off_seq;
+  vira_cu_deviceptr d_mkv = _vira_gpu.cu_paged_scratch + _vira_gpu.cu_paged_off_maxkv;
+  vira_cu_deviceptr d_bt = _vira_gpu.cu_paged_scratch + _vira_gpu.cu_paged_off_bt;
+  vira_cu_deviceptr p_qn = b + o_qn, p_qpe = b + o_qpe, p_qa = b + o_qa, p_ctx = b + o_ctx;
+  vira_cu_deviceptr p_ot = b + o_ot, p_mask = s_mask ? s_mask->cu_buf : 0;
+  int32_t max_blk = _vira_gpu.cu_paged_max_blocks, tm0 = 0, tm1 = 1;
+  int32_t hm32 = (has_mask && s_mask != NULL) ? 1 : 0;
+
+  if (ok) {
+    void *a1[] = {&s_kv->cu_buf, &w_nw->cu_buf, &ec->dev, &d_pos, &d_slot, &T, &kv_lora, &rope,
+                  &eps, &base, &fscale, &ext, &attn_factor, &corr0, &corr1};
+    ok = (_vira_gpu.cuLaunchKernel(_vira_gpu.cu_k_paged_mla_kv_store, (unsigned int)T, 1, 1,
+                                   256, 1, 1, 0, _vira_gpu.cu_stream, a1, NULL) == VIRA_CUDA_SUCCESS);
+  }
+  if (ok) {
+    void *a2[] = {&s_q->cu_buf, &p_qn, &p_qpe, &d_pos, &T, &nh, &nope, &rope,
+                  &base, &fscale, &ext, &attn_factor, &corr0, &corr1};
+    ok = (_vira_gpu.cuLaunchKernel(_vira_gpu.cu_k_paged_mla_q_split, (unsigned int)nh, (unsigned int)T, 1,
+                                   128, 1, 1, 0, _vira_gpu.cu_stream, a2, NULL) == VIRA_CUDA_SUCCESS);
+  }
+  if (ok) {
+    if (fmt_kb == VIRA_WFMT_F32) {
+      void *a3[] = {&p_qn, &w_kb->cu_buf, &p_qa, &T, &nh, &nope, &kv_lora, &tm0};
+      ok = (_vira_gpu.cuLaunchKernel(_vira_gpu.cu_k_mla_proj_f32,
+                                     (unsigned int)(((size_t)kv_lora + 3u) / 4u), (unsigned int)P, 1,
+                                     128, 1, 1, 0, _vira_gpu.cu_stream, a3, NULL) == VIRA_CUDA_SUCCESS);
+    } else {
+      ok = _vira_gpu_quantize_q8_1_launch_locked(p_qn, b + o_q8, P, nope) &&
+           _vira_gpu_mmvq_id_launch_locked(fmt_kb, b + o_q8, w_kb->cu_buf, p_qa, P, nope, kv_lora,
+                                           b + o_ids, 0, (long long)((size_t)kv_lora * rkb));
+    }
+  }
+  if (ok) {
+    void *a4[] = {&p_qa, &p_qpe, &ec->dev, &d_seq, &d_mkv, &d_bt, &p_mask, &hm32, &mask_stride,
+                  &p_ctx, &T, &nh, &kv_lora, &rope, &max_blk, &page_size, &scale};
+    ok = (_vira_gpu.cuLaunchKernel(_vira_gpu.cu_k_paged_mla_attn, (unsigned int)nh, (unsigned int)T, 1,
+                                   256, 1, 1, 0, _vira_gpu.cu_stream, a4, NULL) == VIRA_CUDA_SUCCESS);
+  }
+  if (ok) {
+    if (fmt_vb == VIRA_WFMT_F32) {
+      void *a5[] = {&p_ctx, &w_vb->cu_buf, &s_out->cu_buf, &T, &nh, &kv_lora, &hdv, &tm1};
+      ok = (_vira_gpu.cuLaunchKernel(_vira_gpu.cu_k_mla_proj_f32,
+                                     (unsigned int)(((size_t)hdv + 3u) / 4u), (unsigned int)P, 1,
+                                     128, 1, 1, 0, _vira_gpu.cu_stream, a5, NULL) == VIRA_CUDA_SUCCESS);
+    } else {
+      vira_cu_deviceptr dst_vb = (T == 1) ? s_out->cu_buf : p_ot;
+      ok = _vira_gpu_quantize_q8_1_launch_locked(p_ctx, b + o_q8, P, kv_lora) &&
+           _vira_gpu_mmvq_id_launch_locked(fmt_vb, b + o_q8, w_vb->cu_buf, dst_vb, P, kv_lora, hdv,
+                                           b + o_ids, 0, (long long)((size_t)hdv * rvb));
+      if (ok && T > 1) {
+        void *a6[] = {&p_ot, &s_out->cu_buf, &T, &nh, &hdv};
+        ok = (_vira_gpu.cuLaunchKernel(_vira_gpu.cu_k_mla_hmd_to_mhd,
+                                       (unsigned int)(((size_t)P * (size_t)hdv + 255u) / 256u), 1, 1,
+                                       256, 1, 1, 0, _vira_gpu.cu_stream, a6, NULL) == VIRA_CUDA_SUCCESS);
+      }
+    }
+  }
+  if (ok) {
+    ec->state = 1;
+    _vira_gpu_mark_act_dirty_locked(s_out, out);
+  } else {
+    (void)_vira_gpu_kv_download_locked(ec);
+  }
+  pthread_mutex_unlock(&_vira_gpu.lock);
+  return ok ? 1 : 0;
+}
+
+// Ragged Multi-Slot Mamba-2 SSM Step (Phase 7.2b: T-144):
+// Evaluates contiguous rows [row_off .. row_off + M_seq) of ragged `zxBCdt` [total_T, d_in_proj]
+// into `out` [total_T, d_inner] while updating slot `slot_id` (out of `n_slots`) inside
+// resident `[n_slots * hist_len, d_conv_ch]` and `[n_slots * d_inner, d_state]` state pools.
+static inline int vira_gpu_mamba2_step_sub(float *out, const float *zxBCdt, int total_T,
+                                           int row_off, int M_seq,
+                                           const float *conv_w, const float *conv_b, int has_conv_b,
+                                           const float *dt_b, const float *ssm_a, const float *ssm_d,
+                                           const float *ssm_norm, int has_norm,
+                                           float *conv_state_pool, float *ssm_state_pool,
+                                           int n_slots, int slot_id, int start_pos,
+                                           int d_inner, int d_state, int d_conv,
+                                           int n_head, int n_group, float eps) {
+  const char *env_m2 = getenv("VIRA_GPU_MAMBA2");
+  if (env_m2 != NULL && strcmp(env_m2, "0") == 0) return 0;
+  if (!_vira_gpu.available || !_vira_gpu.enabled || _vira_gpu.simulate_oom ||
+      _vira_gpu.active_backend != VIRA_GPU_BACKEND_CUDA ||
+      _vira_gpu.cu_k_mamba2_conv == NULL || _vira_gpu.cu_k_mamba2_ssm == NULL ||
+      _vira_gpu.cu_k_mamba2_norm == NULL ||
+      out == NULL || zxBCdt == NULL || conv_w == NULL || dt_b == NULL || ssm_a == NULL ||
+      ssm_d == NULL || conv_state_pool == NULL || ssm_state_pool == NULL ||
+      M_seq <= 0 || row_off < 0 || row_off + M_seq > total_T ||
+      slot_id < 0 || slot_id >= n_slots || n_slots < 1 ||
+      d_conv < 1 || d_conv > 8 || d_state < 1 || d_state > 256 ||
+      d_inner <= 0 || n_head <= 0 || n_group <= 0 ||
+      (d_inner % n_head) != 0 || (d_inner % n_group) != 0 || (n_head % n_group) != 0) {
+    return 0;
+  }
+  const int d_conv_ch = d_inner + 2 * n_group * d_state;
+  const int d_in_proj = 2 * d_inner + 2 * n_group * d_state + n_head;
+  const int hist_len = d_conv > 1 ? (d_conv - 1) : 1;
+  const size_t zx_total_bytes = (size_t)total_T * (size_t)d_in_proj * sizeof(float);
+  const size_t out_total_bytes = (size_t)total_T * (size_t)d_inner * sizeof(float);
+  const size_t cs_slot_bytes = (size_t)hist_len * (size_t)d_conv_ch * sizeof(float);
+  const size_t ss_slot_bytes = (size_t)d_inner * (size_t)d_state * sizeof(float);
+  const size_t cs_pool_bytes = (size_t)n_slots * cs_slot_bytes;
+  const size_t ss_pool_bytes = (size_t)n_slots * ss_slot_bytes;
+  const size_t xbc_bytes = (size_t)M_seq * (size_t)d_conv_ch * sizeof(float);
+
+  pthread_mutex_lock(&_vira_gpu.lock);
+  if (!_vira_gpu_cuda_ensure_ctx_locked()) {
+    pthread_mutex_unlock(&_vira_gpu.lock);
+    return 0;
+  }
+  if (_vira_gpu.cu_m2_scratch_cap < xbc_bytes) {
+    if (_vira_gpu.cu_m2_scratch != 0 && _vira_gpu.cuMemFree) {
+      _vira_gpu.cuMemFree(_vira_gpu.cu_m2_scratch);
+      _vira_gpu.cu_m2_scratch = 0;
+      _vira_gpu.cu_m2_scratch_cap = 0;
+    }
+    if (_vira_gpu.cuMemAlloc(&_vira_gpu.cu_m2_scratch, xbc_bytes) != VIRA_CUDA_SUCCESS ||
+        _vira_gpu.cu_m2_scratch == 0) {
+      pthread_mutex_unlock(&_vira_gpu.lock);
+      return 0;
+    }
+    _vira_gpu.cu_m2_scratch_cap = xbc_bytes;
+  }
+
+  vira_cl_int err = 0;
+  _vira_gpu_wfmt fmt = VIRA_WFMT_F32;
+  _vira_gpu_cache_entry *w_cw = _vira_gpu_get_or_upload_weight_locked(conv_w, (size_t)d_conv_ch * (size_t)d_conv, false, false, &fmt, &err);
+  _vira_gpu_cache_entry *w_cb = (err == VIRA_CL_SUCCESS && has_conv_b && conv_b != NULL)
+      ? _vira_gpu_get_or_upload_weight_locked(conv_b, (size_t)d_conv_ch, false, false, &fmt, &err) : NULL;
+  _vira_gpu_cache_entry *w_dt = (err == VIRA_CL_SUCCESS)
+      ? _vira_gpu_get_or_upload_weight_locked(dt_b, (size_t)n_head, false, false, &fmt, &err) : NULL;
+  _vira_gpu_cache_entry *w_a = (err == VIRA_CL_SUCCESS)
+      ? _vira_gpu_get_or_upload_weight_locked(ssm_a, (size_t)n_head, false, false, &fmt, &err) : NULL;
+  _vira_gpu_cache_entry *w_d = (err == VIRA_CL_SUCCESS)
+      ? _vira_gpu_get_or_upload_weight_locked(ssm_d, (size_t)n_head, false, false, &fmt, &err) : NULL;
+  _vira_gpu_cache_entry *w_sn = (err == VIRA_CL_SUCCESS && has_norm && ssm_norm != NULL)
+      ? _vira_gpu_get_or_upload_weight_locked(ssm_norm, (size_t)d_inner, false, false, &fmt, &err) : NULL;
+  if (err != VIRA_CL_SUCCESS || !w_cw || !w_dt || !w_a || !w_d ||
+      (has_conv_b && !w_cb) || (has_norm && !w_sn)) {
+    pthread_mutex_unlock(&_vira_gpu.lock);
+    return 0;
+  }
+
+  bool hit = false;
+  _vira_gpu_act_entry *s_zx = _vira_gpu_get_or_upload_activation_locked(zxBCdt, zx_total_bytes, false, &hit, NULL, NULL, 0, 0, NULL, &err);
+  _vira_gpu_act_entry *s_cs = (err == VIRA_CL_SUCCESS && s_zx)
+      ? _vira_gpu_get_or_upload_activation_locked(conv_state_pool, cs_pool_bytes, true, &hit, s_zx->dev_buf, NULL, s_zx->cu_buf, 0, NULL, &err) : NULL;
+  _vira_gpu_act_entry *s_ss = (err == VIRA_CL_SUCCESS && s_cs)
+      ? _vira_gpu_get_or_upload_activation_locked(ssm_state_pool, ss_pool_bytes, true, &hit, s_zx->dev_buf, s_cs->dev_buf, s_zx->cu_buf, s_cs->cu_buf, NULL, &err) : NULL;
+  _vira_gpu_act_entry *s_out = NULL;
+  if (err == VIRA_CL_SUCCESS && s_ss) {
+    s_out = _vira_gpu_act_hash_find_locked(out);
+    if (s_out == NULL || s_out->bytes != out_total_bytes || s_out->cu_buf == 0) {
+      s_out = _vira_gpu_alloc_activation_slot_locked(out_total_bytes, s_zx->dev_buf, s_cs->dev_buf, s_ss->dev_buf,
+                                                     s_zx->cu_buf, s_cs->cu_buf, s_ss->cu_buf, NULL, NULL, &err);
+      if (err == VIRA_CL_SUCCESS && s_out != NULL) {
+        _vira_gpu_act_bind_locked(s_out, out, out_total_bytes, s_out->epoch, s_out->last_used, false);
+      }
+    }
+  }
+  if (err != VIRA_CL_SUCCESS || !s_zx || !s_cs || !s_ss || !s_out) {
+    pthread_mutex_unlock(&_vira_gpu.lock);
+    return 0;
+  }
+
+  vira_cu_deviceptr p_zx = s_zx->cu_buf + (size_t)row_off * (size_t)d_in_proj * sizeof(float);
+  vira_cu_deviceptr p_out = s_out->cu_buf + (size_t)row_off * (size_t)d_inner * sizeof(float);
+  vira_cu_deviceptr p_cs = s_cs->cu_buf + (size_t)slot_id * cs_slot_bytes;
+  vira_cu_deviceptr p_ss = s_ss->cu_buf + (size_t)slot_id * ss_slot_bytes;
+  vira_cu_deviceptr cb_ptr = w_cb ? w_cb->cu_buf : w_cw->cu_buf;
+  int32_t m32 = M_seq, sp32 = start_pos, di32 = d_inner, ds32 = d_state, dc32 = d_conv;
+  int32_t nh32 = n_head, ng32 = n_group, dch32 = d_conv_ch, dip32 = d_in_proj, hcb32 = has_conv_b ? 1 : 0;
+  float eps32 = eps;
+
+  void *c_args[] = {&p_zx, &w_cw->cu_buf, &cb_ptr, &hcb32, &p_cs, &_vira_gpu.cu_m2_scratch,
+                    &m32, &sp32, &di32, &dch32, &dip32, &dc32};
+  bool ok = (_vira_gpu.cuLaunchKernel(_vira_gpu.cu_k_mamba2_conv,
+                                      (unsigned int)(((size_t)d_conv_ch + 255u) / 256u), 1, 1,
+                                      256, 1, 1, 0, _vira_gpu.cu_stream, c_args, NULL) == VIRA_CUDA_SUCCESS);
+  if (ok) {
+    void *s_args[] = {&p_zx, &_vira_gpu.cu_m2_scratch, &w_dt->cu_buf, &w_a->cu_buf, &w_d->cu_buf,
+                      &p_ss, &p_out, &m32, &sp32, &di32, &ds32, &nh32, &ng32, &dch32, &dip32};
+    ok = (_vira_gpu.cuLaunchKernel(_vira_gpu.cu_k_mamba2_ssm,
+                                   (unsigned int)(((size_t)d_inner + 3u) / 4u), 1, 1,
+                                   128, 1, 1, 0, _vira_gpu.cu_stream, s_args, NULL) == VIRA_CUDA_SUCCESS);
+  }
+  if (ok && has_norm) {
+    void *n_args[] = {&p_out, &w_sn->cu_buf, &di32, &ng32, &eps32};
+    ok = (_vira_gpu.cuLaunchKernel(_vira_gpu.cu_k_mamba2_norm,
+                                   (unsigned int)n_group, (unsigned int)M_seq, 1,
+                                   256, 1, 1, 0, _vira_gpu.cu_stream, n_args, NULL) == VIRA_CUDA_SUCCESS);
+  }
+  if (ok) {
+    _vira_gpu_mark_act_dirty_locked(s_cs, conv_state_pool);
+    _vira_gpu_mark_act_dirty_locked(s_ss, ssm_state_pool);
+    _vira_gpu_mark_act_dirty_locked(s_out, out);
+  }
+  pthread_mutex_unlock(&_vira_gpu.lock);
+  return ok ? 1 : 0;
 }
 
 #endif // VIRA_GPU_H
